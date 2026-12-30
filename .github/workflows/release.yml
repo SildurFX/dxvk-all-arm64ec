@@ -1,0 +1,207 @@
+name: Build DXVK-ALL (x32 / x64 / ARM64EC)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: ''
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build glslang-tools wget xz-utils zip git libsimde-dev
+          sudo mkdir -p /opt/simde-include
+          sudo ln -sf /usr/include/simde /opt/simde-include/simde
+
+      - name: Download and install latest llvm-mingw (UCRT)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 20261215 \
+            --repo mstorsjo/llvm-mingw \
+            --pattern "*ucrt-ubuntu-22.04-x86_64.tar.xz" \
+            --output llvm-mingw.tar.xz
+          sudo mkdir -p /opt/llvm-mingw
+          sudo tar -C /opt/llvm-mingw --strip-components=1 -xJf llvm-mingw.tar.xz
+          echo "/opt/llvm-mingw/bin" >> $GITHUB_PATH
+
+      - name: Route x86 SIMD headers to SIMDe on ARM64EC
+        run: |
+          declare -A MAP=(
+            [mmintrin]="mmx.h"
+            [xmmintrin]="sse.h"
+            [emmintrin]="sse2.h"
+            [pmmintrin]="sse3.h"
+            [tmmintrin]="ssse3.h"
+            [smmintrin]="sse4.1.h"
+            [nmmintrin]="sse4.2.h"
+            [immintrin]="avx2.h"
+          )
+
+          for hdr in "${!MAP[@]}"; do
+            target="${MAP[$hdr]}"
+            find src -type f \( -name "*.cpp" -o -name "*.c" -o -name "*.h" \) -exec sed -i -E \
+              "s|#include[[:space:]]*<${hdr}\.h>|#ifdef _M_ARM64EC\n#include <simde/x86/${target}>\n#else\n#include <${hdr}.h>\n#endif|g" {} +
+          done
+
+      - name: Generate Meson cross-files
+        run: |
+          cat << 'EOF' > cross-x32.txt
+          [binaries]
+          c = 'i686-w64-mingw32-gcc'
+          cpp = 'i686-w64-mingw32-g++'
+          ar = 'i686-w64-mingw32-ar'
+          strip = 'i686-w64-mingw32-strip'
+          windres = 'i686-w64-mingw32-windres'
+          widl = 'i686-w64-mingw32-widl'
+
+          [built-in options]
+          c_args = ['-O3', '-march=i686', '-msse2', '-mfpmath=sse']
+          cpp_args = ['-O3', '-march=i686', '-msse2', '-mfpmath=sse']
+          c_link_args = ['-static-libgcc']
+          cpp_link_args = ['-static-libgcc', '-static-libstdc++']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'x86'
+          cpu = 'i686'
+          endian = 'little'
+          EOF
+
+          cat << 'EOF' > cross-x64.txt
+          [binaries]
+          c = 'x86_64-w64-mingw32-gcc'
+          cpp = 'x86_64-w64-mingw32-g++'
+          ar = 'x86_64-w64-mingw32-ar'
+          strip = 'x86_64-w64-mingw32-strip'
+          windres = 'x86_64-w64-mingw32-windres'
+          widl = 'x86_64-w64-mingw32-widl'
+
+          [built-in options]
+          c_args = ['-O3', '-march=x86-64', '-msse2']
+          cpp_args = ['-O3', '-march=x86-64', '-msse2']
+          c_link_args = ['-static-libgcc']
+          cpp_link_args = ['-static-libgcc', '-static-libstdc++']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'x86_64'
+          cpu = 'x86_64'
+          endian = 'little'
+          EOF
+
+          cat << 'EOF' > cross-arm64ec.txt
+          [binaries]
+          c = 'arm64ec-w64-mingw32-gcc'
+          cpp = 'arm64ec-w64-mingw32-g++'
+          ar = 'arm64ec-w64-mingw32-ar'
+          strip = 'arm64ec-w64-mingw32-strip'
+          windres = 'arm64ec-w64-mingw32-windres'
+          widl = 'arm64ec-w64-mingw32-widl'
+
+          [built-in options]
+          c_args = ['-O3', '-mcpu=cortex-a57', '-isystem', '/opt/simde-include', '-DSIMDE_NO_NATIVE', '-DSIMDE_ENABLE_NATIVE_ALIASES']
+          cpp_args = ['-O3', '-mcpu=cortex-a57', '-stdlib=libc++', '-isystem', '/opt/simde-include', '-DSIMDE_NO_NATIVE', '-DSIMDE_ENABLE_NATIVE_ALIASES']
+          c_link_args = ['-Wl,-Bstatic,-lunwind,-lwinpthread,-Bdynamic']
+          cpp_link_args = ['-stdlib=libc++', '-Wl,-Bstatic,-lc++,-lunwind,-lwinpthread,-Bdynamic']
+
+          [properties]
+          needs_exe_wrapper = true
+
+          [host_machine]
+          system = 'windows'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
+
+      - name: Build 32-bit (x32)
+        run: |
+          meson setup build.x32 \
+            --cross-file cross-x32.txt \
+            --buildtype release \
+            -Db_lto=true \
+            --strip \
+            --prefix "$PWD/stage/x32"
+          ninja -C build.x32 install
+
+      - name: Build 64-bit (x64)
+        run: |
+          meson setup build.x64 \
+            --cross-file cross-x64.txt \
+            --buildtype release \
+            -Db_lto=true \
+            --strip \
+            --prefix "$PWD/stage/x64"
+          ninja -C build.x64 install
+
+      - name: Build ARM64EC (Cortex-A57)
+        run: |
+          sed -i -E "s/'-flto=auto'[[:space:]]*,?//g; s/'-static'[[:space:]]*,?//g; s/'-static-libgcc'[[:space:]]*,?//g; s/'-static-libstdc\+\+'[[:space:]]*,?//g" meson.build
+          meson setup build.arm64ec \
+            --cross-file cross-arm64ec.txt \
+            --buildtype release \
+            -Db_lto=false \
+            --strip \
+            --prefix "$PWD/stage/arm64ec"
+          ninja -C build.arm64ec install
+
+      - name: Package combined archive
+        run: |
+          VERSION=$(cat RELEASE 2>/dev/null || echo "custom")
+          PKG_NAME="dxvk-all-${VERSION}-x32-x64-arm64ec"
+          mkdir -p "release/${PKG_NAME}/x32"
+          mkdir -p "release/${PKG_NAME}/x64"
+          mkdir -p "release/${PKG_NAME}/arm64ec"
+
+          cp stage/x32/bin/*.dll "release/${PKG_NAME}/x32/"
+          cp stage/x64/bin/*.dll "release/${PKG_NAME}/x64/"
+          cp stage/arm64ec/bin/*.dll "release/${PKG_NAME}/arm64ec/"
+          cp dxvk.conf "release/${PKG_NAME}/" || true
+
+          cd release
+          tar -czf "${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          zip -rq "${PKG_NAME}.zip" "${PKG_NAME}"
+          echo "PKG_NAME=${PKG_NAME}" >> $GITHUB_ENV
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PKG_NAME }}
+          path: |
+            release/${{ env.PKG_NAME }}.tar.gz
+            release/${{ env.PKG_NAME }}.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event.inputs.tag_name != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag_name || github.ref_name }}
+          name: DXVK-ALL (${{ github.event.inputs.tag_name || github.ref_name }}) - x32 / x64 / ARM64EC
+          files: |
+            release/${{ env.PKG_NAME }}.tar.gz
+            release/${{ env.PKG_NAME }}.zip
